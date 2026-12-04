@@ -14,8 +14,9 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version as installed_version
 from pathlib import Path
 
@@ -40,11 +41,44 @@ from wger_mcp.server import Server, build_app, serve_stdio
 
 from .conftest import scrubbed_env
 
-# Enough to satisfy config validation; no request ever reaches this host.
-STDIO_ENV = {
-    "WGER_BASE_URL": "https://wger.test",
-    "WGER_API_KEY": "test-api-key",
-}
+STDIO_ENV = {"WGER_API_KEY": "test-api-key"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def stdio_upstream() -> Iterator[tuple[str, threading.Event]]:
+    """Keep the real subprocess startup version request on loopback."""
+    version_body = json.dumps(installed_version("wger-api-client")).encode()
+    version_requested = threading.Event()
+
+    class VersionHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/api/v2/version/":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(version_body)))
+            self.end_headers()
+            version_requested.set()
+            self.wfile.write(version_body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), VersionHandler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{httpd.server_port}"
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setitem(STDIO_ENV, "WGER_BASE_URL", url)
+                for name in ("NO_PROXY", "no_proxy"):
+                    mp.setenv(name, "127.0.0.1", prepend=",")
+                yield url, version_requested
+        finally:
+            httpd.shutdown()
+            thread.join()
+
 
 _TIMEOUT = 30
 
@@ -724,9 +758,13 @@ def test_missing_env_file_is_refused_under_http_transport() -> None:
     assert "Uvicorn running" not in proc.stdout
 
 
-def test_relative_env_file_path_resolves_against_the_process_cwd(tmp_path: Path) -> None:
+def test_relative_env_file_path_resolves_against_the_process_cwd(
+    tmp_path: Path, stdio_upstream: tuple[str, threading.Event]
+) -> None:
     """A relative --env-file resolves against the server process's own cwd."""
-    (tmp_path / "local.env").write_text("WGER_BASE_URL=https://wger.test\nWGER_API_KEY=k\n")
+    url, version_requested = stdio_upstream
+    version_requested.clear()
+    (tmp_path / "local.env").write_text(f"WGER_BASE_URL={url}\nWGER_API_KEY=k\n")
 
     proc = subprocess.Popen(
         [
@@ -773,3 +811,4 @@ def test_relative_env_file_path_resolves_against_the_process_cwd(tmp_path: Path)
     assert line.strip(), f"server never answered initialize; stderr:\n{stderr}"
     reply = json.loads(line)
     assert reply["result"]["serverInfo"]["name"] == "wger"
+    assert version_requested.is_set(), "startup did not request the loopback version endpoint"
