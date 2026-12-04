@@ -46,6 +46,7 @@ def _log(
     reps: str = "8.00",
     weight: str = "50.00",
     exercise: int = 1,
+    weight_unit: int | None = None,
 ) -> Any:
     entry = {
         "id": f"{day}-{hour}-{exercise}",
@@ -53,6 +54,7 @@ def _log(
         "date": f"{day}T{hour:02d}:00:00+00:00",
         "repetitions": reps,
         "weight": weight,
+        **({"weight_unit": weight_unit} if weight_unit is not None else {}),
     }
     return SimpleNamespace(to_dict=lambda entry=entry: entry)
 
@@ -161,3 +163,87 @@ async def test_weekly_summary_counts_active_days(monkeypatch: pytest.MonkeyPatch
     out = _result(await mcp.call_tool("weekly_summary", {"days": 7}))
     assert out["exercises"][0]["active_days"] == 2
     assert out["total_sets"] == 3
+
+
+@pytest.mark.asyncio
+async def test_workout_volume_uses_kg_for_mixed_weight_units(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = _register()
+    day = date.today().isoformat()
+    logs = [_log(day, 10, weight="100.00", weight_unit=2), _log(day, 11, weight_unit=1)]
+    monkeypatch.setattr(analytics.workoutlog_list, "asyncio", _listing(logs))
+
+    summary = _result(await mcp.call_tool("weekly_summary", {}))
+    assert summary["total_volume_kg"] == 762.87
+    assert summary["total_sets"] == 2
+
+    history = _result(await mcp.call_tool("exercise_history", {"exercise_id": "1"}))
+    session = history["sessions"][0]
+    assert session["volume_kg"] == 762.87
+    assert session["top_weight"] == 50
+    assert session["entries"][0]["weight"] == 100
+    assert session["entries"][0]["weight_unit"] == "lb"
+
+    trend = _result(await mcp.call_tool("volume_trend", {"bucket": "day"}))
+    assert trend["series"][0]["volume_kg"] == 762.87
+
+
+@pytest.mark.asyncio
+async def test_records_rank_weights_by_mass_not_the_raw_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = _register()
+    day = date.today().isoformat()
+    logs = [_log(day, 10, weight="100.00", weight_unit=2), _log(day, 11, weight_unit=1)]
+    monkeypatch.setattr(analytics.workoutlog_list, "asyncio", _listing(logs))
+
+    records = _result(await mcp.call_tool("personal_records", {"exercise_id": "1"}))["records"]
+    assert records[0]["max_weight"]["log_id"] == f"{day}-11-1"
+    assert records[0]["max_weight"]["value"] == 50
+    assert records[0]["best_est_1rm"]["log_id"] == f"{day}-11-1"
+
+
+@pytest.mark.asyncio
+async def test_compare_periods_converts_pounds_before_computing_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = _register()
+    today = date.today()
+    since_b = today - timedelta(days=1)
+
+    async def list_for_period(*, date_gte: Any, **_kwargs: Any) -> Any:
+        logs = (
+            [_log(today.isoformat(), 10, weight_unit=1)]
+            if date_gte.date() == today
+            else [_log(since_b.isoformat(), 10, weight="100.00", weight_unit=2)]
+        )
+        return SimpleNamespace(count=len(logs), results=logs)
+
+    monkeypatch.setattr(analytics.workoutlog_list, "asyncio", list_for_period)
+    out = _result(await mcp.call_tool("compare_periods", {"window_days": 1, "gap_days": 0}))
+    assert out["total_a"]["volume_kg"] == 400
+    assert out["total_b"]["volume_kg"] == 362.87
+    assert out["total_delta"]["volume_kg"] == 37.13
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_records_do_not_round_before_selecting_the_best_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+    reverse: bool,
+) -> None:
+    mcp = _register()
+    day = date.today().isoformat()
+    logs = [
+        _log(day, 10, reps="8.00", weight="50.01", weight_unit=2),
+        _log(day, 11, reps="14.00", weight="19.59", weight_unit=1),
+    ]
+    monkeypatch.setattr(
+        analytics.workoutlog_list, "asyncio", _listing(logs[::-1] if reverse else logs)
+    )
+
+    records = _result(await mcp.call_tool("personal_records", {"exercise_id": "1"}))["records"]
+    best = records[0]["best_est_1rm"]
+    assert best["log_id"] == f"{day}-10-1"
+    assert best["value"] == 28.73
