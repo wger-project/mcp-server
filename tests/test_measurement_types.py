@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import respx
 from mcp.server.mcpserver import MCPServer
 from wger_api_client import models as api_models
 
@@ -190,6 +191,74 @@ async def test_a_series_is_condensed_server_side(monkeypatch: pytest.MonkeyPatch
     assert call["date_gte"] == datetime(2026, 8, 1, 0, 0)
     assert "limit" not in call and "offset" not in call
     assert out[0]["sum"] == "960.00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "day", "start", "end"),
+    [
+        (
+            "Africa/Johannesburg",
+            "2026-05-05",
+            "2026-05-05T00:00:00+02:00",
+            "2026-05-06T00:00:00+02:00",
+        ),
+        (
+            "America/New_York",
+            "2026-03-08",
+            "2026-03-08T00:00:00-05:00",
+            "2026-03-09T00:00:00-04:00",
+        ),
+    ],
+)
+async def test_aggregate_date_filters_follow_the_explicit_bucket_zone(
+    zone: str, day: str, start: str, end: str
+) -> None:
+    mcp = _register()
+    with respx.mock(base_url="https://wger.test") as router:
+        aggregate = router.get("/api/v2/measurement/aggregate/").respond(200, json=[])
+        out = _rows(
+            await mcp.call_tool(
+                "summarize_measurements",
+                {"bucket": "day", "date_from": day, "date_to": day, "timezone_name": zone},
+            )
+        )
+    assert out == []
+    params = aggregate.calls.last.request.url.params
+    assert params["tz"] == zone
+    assert params["date__gte"] == start
+    assert params["date__lt"] == end
+
+
+@pytest.mark.asyncio
+async def test_aggregate_explicit_zone_preserves_an_open_lower_bound() -> None:
+    mcp = _register()
+    with respx.mock(base_url="https://wger.test") as router:
+        aggregate = router.get("/api/v2/measurement/aggregate/").respond(200, json=[])
+        await mcp.call_tool(
+            "summarize_measurements",
+            {"date_to": "2026-05-05", "timezone_name": "Africa/Johannesburg"},
+        )
+    params = aggregate.calls.last.request.url.params
+    assert "date__gte" not in params
+    assert params["date__lt"] == "2026-05-06T00:00:00+02:00"
+
+
+@pytest.mark.asyncio
+async def test_aggregate_rejects_an_unknown_zone_with_date_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agg = _Capture([])
+    monkeypatch.setattr(measurements.measurement_aggregate_list, "asyncio", agg)
+    mcp = _register()
+    out = _result(
+        await mcp.call_tool(
+            "summarize_measurements",
+            {"date_from": "2026-05-05", "timezone_name": "Not/AZone"},
+        )
+    )
+    assert not agg.calls
+    assert "Not/AZone" in json.dumps(out)
 
 
 @pytest.mark.asyncio

@@ -51,6 +51,8 @@ dependencies = [
     "starlette>=0.37",
     "uvicorn[standard]>=0.30",
     "wger-api-client>=2.7.1,<2.8",
+    # Calendar overrides use zoneinfo; Windows and some small images have no system data.
+    "tzdata>=2025.2",
 ]
 
 [project.scripts]
