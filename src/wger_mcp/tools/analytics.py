@@ -19,7 +19,7 @@ from wger_api_client.errors import UnexpectedStatus
 
 from ..api_client import paginate
 from ..config import Settings
-from .common import api_tool, as_int, bad_request, day_bounds, opt
+from .common import api_tool, as_int, bad_request, day_bounds, opt, weight_unit_name
 
 
 class _Metric(NamedTuple):
@@ -56,6 +56,7 @@ GROUP_BY_OPTIONS: tuple[str, ...] = ("none", "exercise", "muscle", "category")
 _EX_META_CACHE: dict[int, dict[str, Any]] = {}
 # Ids per request, so that a long history does not build an unwieldy URL
 _EX_META_BATCH = 100
+_KG_PER_LB = 0.45359237
 
 
 def _epley(weight: float, reps: int) -> float:
@@ -178,6 +179,12 @@ def _safe_float(value: Any) -> float:
         return 0.0
 
 
+def _entry_weight_kg(entry: dict[str, Any]) -> float:
+    """Convert pounds before aggregation, without rounding each set."""
+    weight = _safe_float(entry.get("weight"))
+    return weight * _KG_PER_LB if weight_unit_name(entry.get("weight_unit")) == "lb" else weight
+
+
 def _entry_reps(entry: dict[str, Any]) -> int:
     return int(_safe_float(entry.get("repetitions")))
 
@@ -222,7 +229,10 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
     async def weekly_summary(
         days: Annotated[int, Field(ge=1, le=90)] = 7,
     ) -> dict[str, Any]:
-        """Aggregate workoutlog over the last N days: sets/reps/volume per exercise."""
+        """Aggregate workoutlog over the last N days: sets/reps/volume per exercise.
+
+        Logged pound weights are converted to kilograms for volume.
+        """
         since = _since(days)
         logs = await _fetch_logs(api, limit=1000, since=since)
 
@@ -236,7 +246,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             if ex_id is None:
                 continue
             bucket = per_exercise[ex_id]
-            _accumulate(bucket, _entry_reps(entry), _safe_float(entry.get("weight")))
+            _accumulate(bucket, _entry_reps(entry), _entry_weight_kg(entry))
             if d := _entry_day(entry):
                 bucket["dates"].add(d)
 
@@ -266,7 +276,10 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
         limit: Annotated[int, Field(ge=1, le=2000)] = 500,
     ) -> dict[str, Any]:
         """Return chronological workout-log entries for one exercise over the
-        last N days. Includes per-session aggregates (one session per day)."""
+        last N days. Includes per-session aggregates (one session per day).
+        Aggregate pound weights are converted to kilograms; individual entries
+        retain the recorded weight and unit.
+        """
         since = _since(days)
         logs = await _fetch_logs(
             api, limit=limit, since=since, exercise=as_int(exercise_id, "exercise_id")
@@ -275,7 +288,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             lambda: {**_new_metric_bucket(), "entries": []}
         )
         for entry in logs:
-            weight = _safe_float(entry.get("weight"))
+            weight = _entry_weight_kg(entry)
             reps = _entry_reps(entry)
             day = _entry_day(entry)
             b = sessions[day.isoformat() if day else ""]
@@ -284,7 +297,12 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
                 {
                     "id": entry.get("id"),
                     "reps": reps,
-                    "weight": weight,
+                    "weight": _safe_float(entry.get("weight")),
+                    **(
+                        {"weight_unit": weight_unit_name(entry["weight_unit"])}
+                        if entry.get("weight_unit") is not None
+                        else {}
+                    ),
                     "rir": entry.get("rir"),
                 }
             )
@@ -311,7 +329,9 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
     ) -> dict[str, Any]:
         """Compute PRs from workout logs: max weight, max reps, best
         Epley-estimated 1RM. If exercise_id is omitted, returns one record
-        block per exercise."""
+        block per exercise. Pound weights are converted to kilograms before
+        comparison and reporting.
+        """
         since = _since(days)
         exercise = as_int(exercise_id, "exercise_id") if exercise_id is not None else None
         logs = await _fetch_logs(api, limit=5000, since=since, exercise=exercise)
@@ -321,7 +341,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             ex_id = entry.get("exercise")
             if ex_id is None:
                 continue
-            weight = _safe_float(entry.get("weight"))
+            weight = _entry_weight_kg(entry)
             reps = _entry_reps(entry)
             est_1rm = _epley(weight, reps)
             day = _entry_day(entry)
@@ -357,21 +377,26 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
                 }
             if est_1rm > rec["best_est_1rm"]["value"]:
                 rec["best_est_1rm"] = {
-                    "value": round(est_1rm, 2),
+                    "value": est_1rm,
                     "weight": weight,
                     "reps": reps,
                     "date": day_str,
                     "log_id": entry.get("id"),
                 }
 
+        # Select and sort records before rounding, so near ties do not depend
+        # on which set the API returned first.
+        records = sorted(per_ex.values(), key=lambda r: r["best_est_1rm"]["value"], reverse=True)
+        for rec in records:
+            rec["max_weight"]["value"] = round(rec["max_weight"]["value"], 2)
+            rec["max_reps"]["weight"] = round(rec["max_reps"]["weight"], 2)
+            rec["best_est_1rm"]["value"] = round(rec["best_est_1rm"]["value"], 2)
+            rec["best_est_1rm"]["weight"] = round(rec["best_est_1rm"]["weight"], 2)
+
         return {
             "since": since.date().isoformat(),
             "until": date.today().isoformat(),
-            "records": sorted(
-                per_ex.values(),
-                key=lambda r: r["best_est_1rm"]["value"],
-                reverse=True,
-            ),
+            "records": records,
         }
 
     @mcp.tool()
@@ -402,7 +427,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             day = _entry_day(entry)
             if ex_id is None or day is None:
                 continue
-            weight = _safe_float(entry.get("weight"))
+            weight = _entry_weight_kg(entry)
             reps = _entry_reps(entry)
             bkt = _bucket_start(day, bucket)
             for group in _groups_for(ex_id, group_by, ex_cache):
@@ -472,7 +497,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
                 ex_id = entry.get("exercise")
                 if ex_id is None:
                     continue
-                weight = _safe_float(entry.get("weight"))
+                weight = _entry_weight_kg(entry)
                 reps = _entry_reps(entry)
                 _accumulate(totals[period], reps, weight)
                 for group in _groups_for(ex_id, group_by, ex_cache):
