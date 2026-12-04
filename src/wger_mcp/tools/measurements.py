@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
@@ -359,7 +360,8 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
 
         Buckets are cut in the trainee's own calendar, taken from their wger
         profile, so a reading just after midnight counts for the day they had
-        it. timezone_name overrides that with an IANA name ('Europe/Berlin').
+        it. An explicit timezone_name ('Europe/Berlin') applies both to bucket
+        boundaries and to the inclusive date range.
 
         Note the rows split by unit as well: a body weight logged partly in kg
         and partly in lb gives two rows per period, which is why each carries
@@ -378,6 +380,14 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             filters["category"] = as_uuid(category_id, "category_id")
         if timezone_name is not None:
             filters["tz"] = timezone_name
+        if timezone_name and (date_from is not None or date_to is not None):
+            try:
+                zone = ZoneInfo(timezone_name)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ToolInputError(f"unknown timezone '{timezone_name}'") from exc
+            for bound in ("date_gte", "date_lt"):
+                if bound in filters:
+                    filters[bound] = filters[bound].replace(tzinfo=zone)
         # Not paginated: the endpoint answers with the whole series in one go,
         # which is the point of having condensed it. paginate() would look for
         # a `results` envelope that is not there.
