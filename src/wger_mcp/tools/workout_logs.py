@@ -60,7 +60,7 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
     async def log_set(
         exercise_id: str,
         reps: Annotated[float, Field(gt=0, le=REPS_MAX)],
-        weight: Annotated[float, Field(ge=0, le=2000)],
+        weight: Annotated[float | None, Field(ge=0, le=2000)] = None,
         workout_log_date: date | datetime | None = None,
         rir: Annotated[float | None, Field(ge=0, le=RIR_MAX, multiple_of=RIR_STEP)] = None,
         weight_unit: str | None = None,
@@ -98,8 +98,10 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
         with no conversion. Omitted, it follows the trainee's wger profile, so a
         profile set to pounds does not silently record kilograms — and a profile
         that cannot be read refuses the log rather than guessing, so pass the
-        unit to write anyway. weight itself has no default here, so an unloaded
-        set is weight=0.
+        unit to write anyway. Omit weight for work that carries no load, such
+        as a ride logged in minutes or a timed plank: the set is stored with no
+        weight and no weight unit, so wger shows "45 min" rather than a 0 kg
+        row. weight=0 still records an explicit zero.
 
         reps_unit says what `reps` counts: repetitions (wger's default),
         until_failure, seconds, minutes, miles, kilometers, max_reps or meters.
@@ -131,14 +133,19 @@ def register(mcp: MCPServer, api: AuthenticatedClient, settings: Settings) -> No
             raise ToolInputError(
                 "slot_entry_id needs routine_id; both come from get_workout_for_date"
             )
-        unit = as_weight_unit(
-            weight_unit if weight_unit is not None else await profile_weight_unit(api)
-        )
+        if weight is None:
+            if weight_unit is not None:
+                raise ToolInputError("weight_unit needs a weight; omit both for an unloaded set")
+            unit = None
+        else:
+            unit = as_weight_unit(
+                weight_unit if weight_unit is not None else await profile_weight_unit(api)
+            )
         body = api_models.WorkoutLogRequest(
             exercise=as_int(exercise_id, "exercise_id"),
             repetitions=as_decimal(reps),
             repetitions_unit=opt(as_repetition_unit(reps_unit)),
-            weight=as_decimal(weight),
+            weight=None if weight is None else as_decimal(weight),
             weight_unit=unit,
             date=opt(at_noon(workout_log_date)),
             rir=opt_decimal(rir),

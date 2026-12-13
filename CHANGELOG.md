@@ -5,6 +5,11 @@ notes. This file records important changes to *this package*.
 
 ## Unreleased
 
+* `log_set` takes `weight` as optional. Omitted, the set is stored with no
+  weight and no weight unit, so cardio and timed work (a ride logged in
+  minutes) no longer show up as 0 kg rows in wger's log table and charts
+  (wger-project/wger#2563). `weight=0` still records an explicit zero, and a
+  `weight_unit` without a `weight` is refused.
 * Built on version 2 of the MCP Python SDK (`mcp>=2.3`). Clients speaking
   protocol 2026-07-28 are now served natively, without a handshake; older
   clients keep working as before. The server now reports its own version in
