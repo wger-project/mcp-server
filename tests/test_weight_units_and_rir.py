@@ -94,6 +94,44 @@ async def test_pounds_are_stored_as_pounds(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_omitted_weight_is_stored_as_no_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 45-minute ride carries no load: null weight and unit, not 0 kg."""
+    mcp = _register(workout_logs)
+    create = _Capture(LOG)
+    monkeypatch.setattr(workout_logs.workoutlog_create, "asyncio", create)
+    _profile(monkeypatch, "kg")
+    await mcp.call_tool("log_set", {"exercise_id": "1376", "reps": 45, "reps_unit": "minutes"})
+    assert create.body.weight is None
+    assert create.body.weight_unit is None
+    sent = create.body.to_dict()
+    assert sent["weight"] is None
+    assert sent["weight_unit"] is None
+
+
+@pytest.mark.asyncio
+async def test_weight_unit_without_weight_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = _register(workout_logs)
+    create = _Capture(LOG)
+    monkeypatch.setattr(workout_logs.workoutlog_create, "asyncio", create)
+    out = _result(
+        await mcp.call_tool("log_set", {"exercise_id": "73", "reps": 5, "weight_unit": "kg"})
+    )
+    assert not create.called
+    assert json.loads(json.dumps(out))["error"] is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_zero_weight_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = _register(workout_logs)
+    create = _Capture(LOG)
+    monkeypatch.setattr(workout_logs.workoutlog_create, "asyncio", create)
+    _profile(monkeypatch, "kg")
+    await mcp.call_tool("log_set", {"exercise_id": "73", "reps": 12, "weight": 0})
+    assert create.body.weight == "0"
+    assert create.body.weight_unit == 1
+
+
+@pytest.mark.asyncio
 async def test_omitted_unit_follows_a_kilogram_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     mcp = _register(workout_logs)
     create = _Capture(LOG)
